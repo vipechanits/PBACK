@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.19;
+
+import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/utils/Strings.sol";
+import "@openzeppelin/contracts/security/Pausable.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+
+/**
+ * @title P2P27_USDT_Polygon_SecureRelease
+ * @notice Secure production release:
+ *  - Keeps v25 hybrid on-chain payment + proofs
+ *  - Keeps v26 auto-distribution on-chain splitting
+ *  - Adds ReentrancyGuard + Pausable + SafeERC20
+ *  - Admin-configurable INR→USDT rate, wallets, percents
+ *
+ * Network: Polygon (USDT decimals = 6)
+ */
+contract P2P27_USDT_Polygon_SecureRelease is Ownable, ReentrancyGuard, Pausable {
+    using SafeERC20 for IERC20;
+
+    // ---------------------------------------------------------------------
+    // Token & Conversion Config
+    // ---------------------------------------------------------------------
+    IERC20 public usdtPolygon;              // Polygon USDT token (e.g., 0xc213...e8F)
+    uint256 public inrPerUSDT = 100;        // Default: ₹100 = 1 USDT
+    uint8    public constant USDT_DECIMALS = 6;
+
+    event USDTAddressUpdated(address newToken);
+    event ConversionRateUpdated(uint256 newRate);
+
+    function setUSDTAddress(address _usdt) external onlyOwner {
+        require(_usdt != address(0), "invalid USDT");
+        usdtPolygon = IERC20(_usdt);
+        emit USDTAddressUpdated(_usdt);
+    }
+
+    function setConversionRate(uint256 newRate) external onlyOwner {
+        require(newRate > 0 && newRate < 1000, "invalid rate");
+        inrPerUSDT = newRate;
+        emit ConversionRateUpdated(newRate);
+    }
+
+    function convertINRtoUSDT(uint256 amountINR) public view returns (uint256) {
+        // USDT has 6 decimals on Polygon
+        // amountINR * 10^6 / inrPerUSDT
+        return (amountINR * (10 ** USDT_DECIMALS)) / inrPerUSDT;
+    }
+
+    // ---------------------------------------------------------------------
+    // Core Data Structures (Proofs & Accounting) — from v25
+    // ---------------------------------------------------------------------
+    enum PaymentStatus {
+        None,
+        Submitted,
+        Confirmed,
+        Rejected
+    }
+
+    struct PaymentProof {
+        address from;
+        address to;
+        uint256 amountINR;     // INR reference value
+        uint256 localAmount;   // USDT amount (6 decimals)
+        string  currency;      // "USDT"
+        string  paymentType;   // "sponsor" | "binary" | "matrix" | "auto"
+        string  proof;         // "onchain" | "autodistribute" | (legacy text)
+        string  txHash;        // "onchain" | "auto" | (legacy tx id)
+        uint64  submittedAt;
+        uint64  confirmedAt;
+        PaymentStatus status;
+    }
+
+    mapping(string => PaymentProof) public paymentProofs; // proofHash => record
+    mapping(string => bool) public usedProofHash;         // guard duplicates
+
+    // Simple INR accounting buckets (optional dashboards)
+    mapping(address => uint256) public sponsorIncome;
+    mapping(address => uint256) public binaryIncome;
+    mapping(address => uint256) public matrixIncome;
+
+    bytes32 internal constant HASH_SPONSOR = keccak256("sponsor");
+    bytes32 internal constant HASH_BINARY  = keccak256("binary");
+    bytes32 internal constant HASH_MATRIX  = keccak256("matrix");
+
+    // ---------------------------------------------------------------------
+    // Auto Distribution Config — from v26
+    // ---------------------------------------------------------------------
+    address public adminWallet;
+    address public treasuryWallet;
+
+    // Percentages (sum <= 100)
+    uint256 public sponsorPercent = 40;   // %
+    uint256 public binaryPercent  = 30;   // %
+    uint256 public matrixPercent  = 20;   // %
+    uint256 public adminPercent   = 10;   // %
+
+    bool public autoDistributionEnabled = true;
+
+    event DistributionPercentsUpdated(uint256 sponsor, uint256 binary, uint256 matrix, uint256 admin);
+    event AdminWalletsUpdated(address adminWallet, address treasuryWallet);
+    event AutoDistributionToggled(bool enabled);
+
+    // ---------------------------------------------------------------------
+    // Events
+    // ---------------------------------------------------------------------
+    event PaymentConfirmed(
+        string indexed proofHash,
+        address indexed from,
+        address indexed to,
+        string paymentType,
+        string txHash
+    );
+
+    event UserActivated(address indexed user);
+
+    event DistributionExecuted(
+        address indexed payer,
+        address indexed sponsor,
+        address indexed adminWallet,
+        uint256 usdtAmount,
+        uint256 inrValue,
+        uint256 sponsorUSDT,
+        uint256 binaryUSDT,
+        uint256 matrixUSDT,
+        uint256 adminUSDT
+    );
+
+    // ---------------------------------------------------------------------
+    // Owner Controls
+    // ---------------------------------------------------------------------
+    function setDistributionPercents(
+        uint256 _sponsor,
+        uint256 _binary,
+        uint256 _matrix,
+        uint256 _admin
+    ) external onlyOwner {
+        require(_sponsor + _binary + _matrix + _admin <= 100, "sum>100");
+        sponsorPercent = _sponsor;
+        binaryPercent  = _binary;
+        matrixPercent  = _matrix;
+        adminPercent   = _admin;
+        emit DistributionPercentsUpdated(_sponsor, _binary, _matrix, _admin);
+    }
+
+    function setAdminWallets(address _admin, address _treasury) external onlyOwner {
+        require(_admin != address(0) && _treasury != address(0), "zero addr");
+        adminWallet = _admin;
+        treasuryWallet = _treasury;
+        emit AdminWalletsUpdated(_admin, _treasury);
+    }
+
+    function setAutoDistribution(bool flag) external onlyOwner {
+        autoDistributionEnabled = flag;
+        emit AutoDistributionToggled(flag);
+    }
+
+    // Pause / Unpause (emergency circuit breaker)
+    function pause() external onlyOwner { _pause(); }
+    function unpause() external onlyOwner { _unpause(); }
+
+    // ---------------------------------------------------------------------
+    // v25: Hybrid On-chain Pay to Receiver + Auto-Proof
+    // ---------------------------------------------------------------------
+    /**
+     * @notice User pays USDT directly to `to` and contract records/activates.
+     * @dev Requires prior ERC-20 approval if called via a meta flow that pulls funds,
+     *      BUT this function pushes funds using the user's allowance to this contract ONLY IF NEEDED.
+     *      Here we *send* from user to `to` using transferFrom to ensure allowance security.
+     */
+    function payAndSubmitProof(
+        address to,
+        uint256 amountINR,
+        string calldata paymentType
+    ) external nonReentrant whenNotPaused {
+        require(address(usdtPolygon) != address(0), "USDT not set");
+        require(to != address(0), "invalid receiver");
+        require(amountINR > 0, "invalid amount");
+        require(bytes(paymentType).length > 0, "missing type");
+
+        uint256 usdtAmount = convertINRtoUSDT(amountINR);
+
+        // Pull from user and forward to receiver atomically
+        usdtPolygon.safeTransferFrom(msg.sender, to, usdtAmount);
+
+        // Unique proof id: payer+to+type+time
+        string memory proofHash = _toHex(keccak256(abi.encodePacked(msg.sender, to, paymentType, block.timestamp)));
+        require(!usedProofHash[proofHash], "proof exists");
+
+        PaymentProof storage p = paymentProofs[proofHash];
+        p.from = msg.sender;
+        p.to = to;
+        p.amountINR = amountINR;
+        p.localAmount = usdtAmount;
+        p.currency = "USDT";
+        p.paymentType = paymentType;
+        p.proof = "onchain";
+        p.txHash = "onchain";
+        p.submittedAt = uint64(block.timestamp);
+        p.confirmedAt = uint64(block.timestamp);
+        p.status = PaymentStatus.Confirmed;
+
+        usedProofHash[proofHash] = true;
+        emit PaymentConfirmed(proofHash, msg.sender, to, paymentType, "onchain");
+
+        // Simple INR accounting buckets
+        bytes32 pt = keccak256(bytes(paymentType));
+        if (pt == HASH_SPONSOR) {
+            sponsorIncome[to] += amountINR;
+        } else if (pt == HASH_MATRIX) {
+            matrixIncome[to] += amountINR;
+        } else if (pt == HASH_BINARY) {
+            binaryIncome[to] += amountINR;
+        }
+
+        emit UserActivated(msg.sender);
+    }
+
+    // ---------------------------------------------------------------------
+    // v26: Auto-Distribute — Pull to Contract then Split by %s
+    // ---------------------------------------------------------------------
+    /**
+     * @notice User pays in INR terms; contract pulls USDT and splits as configured.
+     * @param sponsor Sponsor/upline receiver (can be address(0) to skip)
+     * @param binary  Binary upline receiver (can be address(0) to skip)
+     * @param matrix  Matrix upline receiver (can be address(0) to skip)
+     * @param amountINR INR amount converted using current inrPerUSDT
+     */
+    function payAndDistribute(
+        address sponsor,
+        address binary,
+        address matrix,
+        uint256 amountINR
+    ) external nonReentrant whenNotPaused {
+        require(autoDistributionEnabled, "distribution disabled");
+        require(address(usdtPolygon) != address(0), "USDT not set");
+        require(adminWallet != address(0), "admin wallet not set");
+        require(amountINR > 0, "invalid amount");
+
+        uint256 usdtAmount = convertINRtoUSDT(amountINR);
+
+        // Pull full amount into contract, then split safely
+        usdtPolygon.safeTransferFrom(msg.sender, address(this), usdtAmount);
+
+        _autoDistribute(msg.sender, sponsor, binary, matrix, usdtAmount, amountINR);
+    }
+
+    function _autoDistribute(
+        address payer,
+        address sponsor,
+        address binary,
+        address matrix,
+        uint256 usdtAmount,
+        uint256 amountINR
+    ) internal {
+        // Compute splits
+        uint256 sp = (usdtAmount * sponsorPercent) / 100;
+        uint256 bp = (usdtAmount * binaryPercent) / 100;
+        uint256 mp = (usdtAmount * matrixPercent) / 100;
+
+        // Admin gets the remainder to avoid rounding loss
+        uint256 ap = usdtAmount - sp - bp - mp;
+
+        // Route funds atomically
+        if (sp > 0 && sponsor != address(0)) {
+            usdtPolygon.safeTransfer(sponsor, sp);
+        }
+        if (bp > 0 && binary != address(0)) {
+            usdtPolygon.safeTransfer(binary, bp);
+        }
+        if (mp > 0 && matrix != address(0)) {
+            usdtPolygon.safeTransfer(matrix, mp);
+        }
+        if (ap > 0) {
+            // Split admin share 50/50 to admin + treasury (optional, change as you prefer)
+            uint256 apAdmin = ap / 2;
+            uint256 apTreas = ap - apAdmin;
+
+            usdtPolygon.safeTransfer(adminWallet, apAdmin);
+            if (treasuryWallet != address(0) && apTreas > 0) {
+                usdtPolygon.safeTransfer(treasuryWallet, apTreas);
+            } else if (apTreas > 0) {
+                // if treasury not set, send all to admin
+                usdtPolygon.safeTransfer(adminWallet, apTreas);
+            }
+        }
+
+        // Record a single auto proof (primary 'to' = sponsor for reference)
+        string memory proofHash = _toHex(
+            keccak256(abi.encodePacked(payer, sponsor, amountINR, block.timestamp))
+        );
+        require(!usedProofHash[proofHash], "proof exists");
+
+        PaymentProof storage p = paymentProofs[proofHash];
+        p.from = payer;
+        p.to = sponsor;
+        p.amountINR = amountINR;
+        p.localAmount = usdtAmount;
+        p.currency = "USDT";
+        p.paymentType = "auto";
+        p.proof = "autodistribute";
+        p.txHash = "onchain";
+        p.submittedAt = uint64(block.timestamp);
+        p.confirmedAt = uint64(block.timestamp);
+        p.status = PaymentStatus.Confirmed;
+
+        usedProofHash[proofHash] = true;
+
+        // Update INR accounting buckets for dashboards
+        if (sponsor != address(0)) sponsorIncome[sponsor] += (amountINR * sponsorPercent) / 100;
+        if (binary  != address(0)) binaryIncome[binary]   += (amountINR * binaryPercent)  / 100;
+        if (matrix  != address(0)) matrixIncome[matrix]   += (amountINR * matrixPercent)  / 100;
+
+        emit PaymentConfirmed(proofHash, payer, sponsor, "auto", "onchain");
+        emit DistributionExecuted(
+            payer, sponsor, adminWallet, usdtAmount, amountINR, sp, bp, mp, ap
+        );
+        emit UserActivated(payer);
+    }
+
+    // ---------------------------------------------------------------------
+    // View helpers
+    // ---------------------------------------------------------------------
+    function getPaymentProof(string calldata proofHash)
+        external
+        view
+        returns (PaymentProof memory)
+    {
+        return paymentProofs[proofHash];
+    }
+
+    function getCurrentRate() external view returns (uint256) {
+        return inrPerUSDT;
+    }
+
+    function getPercents()
+        external
+        view
+        returns (uint256 sponsorP, uint256 binaryP, uint256 matrixP, uint256 adminP)
+    {
+        return (sponsorPercent, binaryPercent, matrixPercent, adminPercent);
+    }
+
+    function getWallets() external view returns (address adminW, address treasuryW) {
+        return (adminWallet, treasuryWallet);
+    }
+
+    // ---------------------------------------------------------------------
+    // Internal utility: bytes32 → hex string
+    // ---------------------------------------------------------------------
+    function _toHex(bytes32 data) internal pure returns (string memory) {
+        bytes16 hexAlphabet = 0x30313233343536373839616263646566; // "0123456789abcdef"
+        bytes memory str = new bytes(64);
+        for (uint i = 0; i < 32; i++) {
+            uint8 b = uint8(data[i]);
+            str[2*i]     = bytes1(hexAlphabet[b >> 4]);
+            str[2*i + 1] = bytes1(hexAlphabet[b & 0x0f]);
+        }
+        return string(str);
+    }
+}
